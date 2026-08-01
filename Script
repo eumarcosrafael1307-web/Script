@@ -1,0 +1,1251 @@
+-- Tentativa de carregamento seguro do Rayfield
+local success, Rayfield = pcall(function()
+    return loadstring(game:HttpGet('https://raw.githubusercontent.com/UI-Libraries/Rayfield/main/source'))()
+end)
+
+if not success or not Rayfield then
+    success, Rayfield = pcall(function()
+        return loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+    end)
+end
+
+if not success or not Rayfield then
+    warn("[ERRO] Não foi possível carregar o Rayfield. Verifique sua conexão ou executor. Erro:", Rayfield)
+    return
+end
+
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+local Window = Rayfield:CreateWindow({
+    Name = "Gravador de Rota + Auto JJ + TAF",
+    LoadingTitle = "Gravador de Rota",
+    LoadingSubtitle = "EB do Delta",
+    ConfigurationSaving = { Enabled = false }
+})
+
+local TabGravar = Window:CreateTab("Gravar Rota", 4483362458)
+local TabRotas = Window:CreateTab("Rotas Salvas", 4483362458)
+local TabHitbox = Window:CreateTab("Hitbox Debug", 4483362458)
+local TabJJ = Window:CreateTab("Auto JJ", 4483362458)
+local TabTAF = Window:CreateTab("TAF / Divisões", 4483362458)
+local TabTreinamento = Window:CreateTab("Treinamentos", 4483362458)
+
+--------------------------------------------------------------------------------
+-- FUNÇÃO AUXILIAR DE COPIAR TEXTO
+--------------------------------------------------------------------------------
+
+local function copiarTexto(texto)
+    if setclipboard then
+        setclipboard(texto)
+        Rayfield:Notify({Title = "Copiado!", Content = '"' .. texto .. '"', Duration = 1.5})
+    else
+        Rayfield:Notify({Title = "Erro", Content = "Seu executor não suporta setclipboard.", Duration = 2})
+    end
+end
+
+--------------------------------------------------------------------------------
+-- HITBOX
+--------------------------------------------------------------------------------
+
+local hitboxEnabled = false
+local hitboxSize = 6
+local originalSizes = {}
+
+local function expandHitbox(player)
+    if player == LocalPlayer then return end
+    if not player.Character then return end
+    local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    if not originalSizes[player] then
+        originalSizes[player] = {
+            Size = hrp.Size,
+            Transparency = hrp.Transparency,
+            Color = hrp.Color,
+            Material = hrp.Material,
+            CanCollide = hrp.CanCollide,
+            CanTouch = hrp.CanTouch
+        }
+    end
+
+    local safeSize = math.clamp(hitboxSize, 2, 8)
+    hrp.Size = Vector3.new(safeSize, safeSize, safeSize)
+    hrp.Transparency = 0.5
+    hrp.Color = Color3.fromRGB(255, 0, 0)
+    hrp.Material = Enum.Material.ForceField
+    hrp.CanCollide = false
+    hrp.CanTouch = true
+end
+
+local function resetHitbox(player)
+    if not player or not player.Character then return end
+    local hrp = player.Character:FindFirstChild("HumanoidRootPart")
+    if hrp and originalSizes[player] then
+        local data = originalSizes[player]
+        hrp.Size = data.Size
+        hrp.Transparency = data.Transparency
+        hrp.Color = data.Color
+        hrp.Material = data.Material
+        hrp.CanCollide = data.CanCollide
+        hrp.CanTouch = data.CanTouch
+    end
+    originalSizes[player] = nil
+end
+
+local function removeAllHitboxes()
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            resetHitbox(player)
+        end
+    end
+    table.clear(originalSizes)
+end
+
+Players.PlayerAdded:Connect(function(player)
+    player.CharacterAdded:Connect(function()
+        task.wait(1)
+        if hitboxEnabled and player ~= LocalPlayer then
+            expandHitbox(player)
+        end
+    end)
+end)
+
+RunService.Heartbeat:Connect(function()
+    if not hitboxEnabled then return end
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            expandHitbox(player)
+        end
+    end
+end)
+
+--------------------------------------------------------------------------------
+-- SISTEMA DE SALVAR / CARREGAR ROTAS
+--------------------------------------------------------------------------------
+
+local SAVE_FILE = "Rotas_EB_Delta.json"
+local savedRoutes = {}
+local selectedRouteToDelete = nil
+local dropdownExcluir = nil
+
+local function saveRoutesToFile()
+    local success, err = pcall(function()
+        local toSave = {}
+        for name, info in pairs(savedRoutes) do
+            toSave[name] = {
+                data = info.data,
+                startPos = {info.startCF.X, info.startCF.Y, info.startCF.Z},
+                startRot = {info.startCF:ToEulerAnglesYXZ()}
+            }
+        end
+        writefile(SAVE_FILE, HttpService:JSONEncode(toSave))
+    end)
+    return success
+end
+
+local function loadRoutesFromFile()
+    local success, result = pcall(function()
+        if isfile and isfile(SAVE_FILE) then
+            local content = readfile(SAVE_FILE)
+            local decoded = HttpService:JSONDecode(content)
+            
+            for name, info in pairs(decoded) do
+                local startCF = CFrame.new(info.startPos[1], info.startPos[2], info.startPos[3]) * CFrame.Angles(info.startRot[1], info.startRot[2], info.startRot[3])
+                savedRoutes[name] = {
+                    data = info.data,
+                    startCF = startCF
+                }
+            end
+            return true
+        end
+        return false
+    end)
+    return success and result
+end
+
+loadRoutesFromFile()
+
+--------------------------------------------------------------------------------
+-- AUTO PARKOUR (MARCADORES NO MAPA)
+--------------------------------------------------------------------------------
+
+local autoParkourEnabled = false
+local parkourFolder = nil
+
+local function clearParkourMarkers()
+    if parkourFolder then
+        parkourFolder:Destroy()
+        parkourFolder = nil
+    end
+end
+
+local function updateParkourMarkers()
+    clearParkourMarkers()
+    if not autoParkourEnabled then return end
+
+    parkourFolder = Instance.new("Folder")
+    parkourFolder.Name = "AutoParkourMarkers"
+    parkourFolder.Parent = Workspace
+
+    for name, routeInfo in pairs(savedRoutes) do
+        if routeInfo.startCF then
+            local startPos = routeInfo.startCF.Position
+
+            local part = Instance.new("Part")
+            part.Size = Vector3.new(1.5, 1.5, 1.5)
+            part.Position = startPos
+            part.Anchored = true
+            part.CanCollide = false
+            part.Transparency = 0.5
+            part.Material = Enum.Material.Neon
+            part.Color = Color3.fromRGB(255, 170, 0)
+            part.Parent = parkourFolder
+
+            local gui = Instance.new("BillboardGui")
+            gui.Size = UDim2.new(0, 150, 0, 50)
+            gui.AlwaysOnTop = true
+            gui.Adornee = part
+            gui.Parent = part
+
+            local textLabel = Instance.new("TextLabel")
+            textLabel.Size = UDim2.new(1, 0, 1, 0)
+            textLabel.BackgroundTransparency = 1
+            textLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+            textLabel.TextStrokeTransparency = 0
+            textLabel.TextScaled = true
+            textLabel.Font = Enum.Font.SourceSansBold
+            textLabel.Text = name .. "\nCalculando..."
+            textLabel.Parent = gui
+
+            task.spawn(function()
+                while autoParkourEnabled and part and part.Parent do
+                    local char = LocalPlayer.Character
+                    if char and char:FindFirstChild("HumanoidRootPart") then
+                        local dist = (char.HumanoidRootPart.Position - startPos).Magnitude
+                        textLabel.Text = string.format("%s\n[%.1fm]", name, dist)
+                    end
+                    task.wait(0.2)
+                end
+            end)
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- GRAVAÇÃO E REPRODUÇÃO DE ROTA
+--------------------------------------------------------------------------------
+
+local currentRouteData = {}
+local isRecording = false
+local isPlaying = false
+local renderConnection = nil
+local pathFolder = nil
+local routeNameInput = "MinhaRota"
+local autoStartEnabled = true
+
+local ALIGN_DISTANCE = 3.0
+local ALIGN_ANGLE = 60
+
+local function clearPathLine()
+    if pathFolder then
+        pathFolder:Destroy()
+        pathFolder = nil
+    end
+end
+
+local function drawPathLine(data)
+    clearPathLine()
+    if not data or #data < 2 then return end
+
+    pathFolder = Instance.new("Folder")
+    pathFolder.Name = "RoutePathVisualizer"
+    pathFolder.Parent = Workspace
+
+    for i = 1, #data - 1 do
+        local p1 = Vector3.new(data[i].Pos[1], data[i].Pos[2], data[i].Pos[3])
+        local p2 = Vector3.new(data[i+1].Pos[1], data[i+1].Pos[2], data[i+1].Pos[3])
+        local distance = (p1 - p2).Magnitude
+        if distance > 0.05 then
+            local part = Instance.new("Part")
+            part.Size = Vector3.new(0.15, 0.15, distance)
+            part.CFrame = CFrame.new(p1:Lerp(p2, 0.5), p2)
+            part.Anchored = true
+            part.CanCollide = false
+            part.Material = Enum.Material.Neon
+            part.Color = Color3.fromRGB(0, 255, 150)
+            part.Transparency = 0.3
+            part.Parent = pathFolder
+        end
+    end
+end
+
+local function startRecording()
+    currentRouteData = {}
+    clearPathLine()
+    isRecording = true
+
+    local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    local humanoid = character:WaitForChild("Humanoid")
+    local hrp = character:WaitForChild("HumanoidRootPart")
+    local wasJumping = false
+
+    renderConnection = RunService.Heartbeat:Connect(function()
+        if not isRecording or not hrp or not humanoid or not hrp.Parent then return end
+
+        local isJumping = humanoid.Jump or humanoid:GetState() == Enum.HumanoidStateType.Jumping
+        local jumpTriggered = isJumping and not wasJumping
+        wasJumping = isJumping
+
+        local cf = hrp.CFrame
+        table.insert(currentRouteData, {
+            Pos = {cf.X, cf.Y, cf.Z},
+            Rot = {cf:ToEulerAnglesYXZ()},
+            Jump = jumpTriggered,
+            Speed = humanoid.WalkSpeed
+        })
+    end)
+end
+
+local function stopRecording()
+    isRecording = false
+    if renderConnection then
+        renderConnection:Disconnect()
+        renderConnection = nil
+    end
+    drawPathLine(currentRouteData)
+end
+
+local function walkToPosition(targetPos)
+    local character = LocalPlayer.Character
+    if not character then return false end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not humanoid or not hrp then return false end
+
+    humanoid:MoveTo(targetPos)
+    
+    local timeout = 4
+    local startWait = tick()
+    
+    while (hrp.Position - targetPos).Magnitude > 0.8 and (tick() - startWait) < timeout do
+        task.wait(0.05)
+    end
+    return true
+end
+
+local function playRouteData(data, startCF)
+    if isPlaying or not data or #data == 0 then return end
+    isPlaying = true
+    drawPathLine(data)
+
+    local character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+    local humanoid = character:WaitForChild("Humanoid")
+    local hrp = character:WaitForChild("HumanoidRootPart")
+
+    if startCF then
+        local startPos = startCF.Position
+        if (hrp.Position - startPos).Magnitude > 0.8 then
+            walkToPosition(startPos)
+        end
+    end
+
+    humanoid.AutoRotate = false
+    humanoid.PlatformStand = false
+    humanoid.Sit = false
+
+    local previousPos = hrp.Position
+    local lastTime = tick()
+
+    for i = 1, #data do
+        if not isPlaying or not hrp or not hrp.Parent or not humanoid or not humanoid.Parent then
+            break
+        end
+
+        local frame = data[i]
+        local now = tick()
+        local dt = math.clamp(now - lastTime, 0.001, 0.1)
+        lastTime = now
+
+        if frame.Speed then
+            humanoid.WalkSpeed = frame.Speed
+        end
+
+        local targetPos = Vector3.new(frame.Pos[1], frame.Pos[2], frame.Pos[3])
+        local targetCFrame = CFrame.new(targetPos) * CFrame.Angles(frame.Rot[1], frame.Rot[2], frame.Rot[3])
+
+        local moveDelta = targetPos - previousPos
+        local velocity = moveDelta / dt
+        previousPos = targetPos
+
+        hrp.CFrame = targetCFrame
+        hrp.AssemblyLinearVelocity = Vector3.new(velocity.X, hrp.AssemblyLinearVelocity.Y, velocity.Z)
+
+        if frame.Jump then
+            humanoid.Jump = true
+            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+        else
+            local state = humanoid:GetState()
+            if state ~= Enum.HumanoidStateType.Jumping
+               and state ~= Enum.HumanoidStateType.Freefall
+               and state ~= Enum.HumanoidStateType.FallingDown then
+                humanoid:ChangeState(Enum.HumanoidStateType.Running)
+            end
+        end
+
+        RunService.Heartbeat:Wait()
+    end
+
+    if humanoid and humanoid.Parent then
+        humanoid.AutoRotate = true
+        humanoid.WalkSpeed = 16
+    end
+    if hrp and hrp.Parent then
+        hrp.AssemblyLinearVelocity = Vector3.zero
+    end
+
+    isPlaying = false
+end
+
+local function checkAutoStart()
+    if not autoStartEnabled or isPlaying or isRecording then return end
+    if not LocalPlayer.Character then return end
+
+    local hrp = LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    for routeName, routeInfo in pairs(savedRoutes) do
+        if routeInfo.startCF then
+            local distance = (hrp.Position - routeInfo.startCF.Position).Magnitude
+            if distance <= ALIGN_DISTANCE then
+                local currentLook = hrp.CFrame.LookVector
+                local startLook = routeInfo.startCF.LookVector
+                local angle = math.deg(math.acos(math.clamp(currentLook:Dot(startLook), -1, 1)))
+
+                if angle <= ALIGN_ANGLE then
+                    autoStartEnabled = false
+                    task.spawn(function()
+                        playRouteData(routeInfo.data, routeInfo.startCF)
+                        task.wait(2)
+                        autoStartEnabled = true
+                    end)
+                    break
+                end
+            end
+        end
+    end
+end
+
+RunService.Heartbeat:Connect(function()
+    checkAutoStart()
+end)
+
+local function refreshRoutesList()
+    local names = {}
+    for name, _ in pairs(savedRoutes) do
+        table.insert(names, name)
+        TabRotas:CreateButton({
+            Name = "▶️ " .. name,
+            Callback = function()
+                if isRecording then stopRecording() end
+                if isPlaying then return end
+                task.spawn(function()
+                    playRouteData(savedRoutes[name].data, savedRoutes[name].startCF)
+                end)
+            end,
+        })
+    end
+
+    if #names == 0 then
+        names = {"Nenhuma Rota Encontrada"}
+    end
+
+    if dropdownExcluir then
+        dropdownExcluir:Refresh(names)
+    end
+
+    if autoParkourEnabled then
+        updateParkourMarkers()
+    end
+end
+
+--------------------------------------------------------------------------------
+-- INTERFACE - GRAVAR ROTA
+--------------------------------------------------------------------------------
+
+TabGravar:CreateInput({
+    Name = "Nome da Rota",
+    PlaceholderText = "Ex: Rota_01",
+    RemoveTextOnFocusLost = false,
+    Callback = function(Text)
+        routeNameInput = Text ~= "" and Text or "MinhaRota"
+    end,
+})
+
+TabGravar:CreateButton({
+    Name = "🔴 Iniciar Gravação",
+    Callback = function()
+        if isPlaying then return end
+        stopRecording()
+        startRecording()
+        pcall(function()
+            Rayfield:Toggle()
+        end)
+    end,
+})
+
+TabGravar:CreateButton({
+    Name = "⏹️ Parar Gravação",
+    Callback = function()
+        stopRecording()
+    end,
+})
+
+TabGravar:CreateButton({
+    Name = "💾 Salvar Rota Atual",
+    Callback = function()
+        if #currentRouteData == 0 then
+            Rayfield:Notify({Title = "Erro", Content = "Grave uma rota primeiro!", Duration = 2})
+            return
+        end
+
+        local nameToPlay = routeNameInput
+        local first = currentRouteData[1]
+        local startCF = CFrame.new(first.Pos[1], first.Pos[2], first.Pos[3]) * CFrame.Angles(first.Rot[1], first.Rot[2], first.Rot[3])
+
+        savedRoutes[nameToPlay] = {
+            data = currentRouteData,
+            startCF = startCF
+        }
+
+        saveRoutesToFile()
+        refreshRoutesList()
+
+        Rayfield:Notify({Title = "Sucesso", Content = "Rota salva permanentemente!", Duration = 2})
+    end,
+})
+
+TabGravar:CreateButton({
+    Name = "🗑️ Limpar Linha do Mapa",
+    Callback = function()
+        clearPathLine()
+    end,
+})
+
+TabGravar:CreateToggle({
+    Name = "Início Automático (posição salva)",
+    CurrentValue = true,
+    Callback = function(Value)
+        autoStartEnabled = Value
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- INTERFACE - ROTAS SALVAS
+--------------------------------------------------------------------------------
+
+TabRotas:CreateToggle({
+    Name = "🚩 AUTO PARKOUR (Mostrar Marcadores e Distância)",
+    CurrentValue = false,
+    Callback = function(Value)
+        autoParkourEnabled = Value
+        if Value then
+            updateParkourMarkers()
+        else
+            clearParkourMarkers()
+        end
+    end,
+})
+
+dropdownExcluir = TabRotas:CreateDropdown({
+    Name = "Selecionar Rota para Excluir",
+    Options = {"Nenhuma Rota Encontrada"},
+    CurrentOption = {"Nenhuma Rota Encontrada"},
+    Callback = function(Option)
+        selectedRouteToDelete = Option[1]
+    end,
+})
+
+TabRotas:CreateButton({
+    Name = "❌ Excluir Rota Selecionada",
+    Callback = function()
+        local name = selectedRouteToDelete
+        if name and savedRoutes[name] then
+            savedRoutes[name] = nil
+            saveRoutesToFile()
+            refreshRoutesList()
+            Rayfield:Notify({Title = "Excluído", Content = "Rota '" .. name .. "' removida!", Duration = 2})
+        else
+            Rayfield:Notify({Title = "Erro", Content = "Selecione uma rota válida!", Duration = 2})
+        end
+    end,
+})
+
+TabRotas:CreateButton({
+    Name = "🔄 Recarregar Lista de Rotas",
+    Callback = function()
+        loadRoutesFromFile()
+        refreshRoutesList()
+        Rayfield:Notify({Title = "Rotas", Content = "Lista atualizada!", Duration = 2})
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- HITBOX INTERFACE
+--------------------------------------------------------------------------------
+
+TabHitbox:CreateToggle({
+    Name = "Mostrar Hitbox",
+    CurrentValue = false,
+    Callback = function(value)
+        hitboxEnabled = value
+        if value then
+            for _, player in pairs(Players:GetPlayers()) do
+                expandHitbox(player)
+            end
+        else
+            removeAllHitboxes()
+        end
+    end,
+})
+
+TabHitbox:CreateSlider({
+    Name = "Tamanho da Hitbox",
+    Range = {2, 8},
+    Increment = 1,
+    CurrentValue = 6,
+    Callback = function(value)
+        hitboxSize = value
+        if hitboxEnabled then
+            for _, player in pairs(Players:GetPlayers()) do
+                expandHitbox(player)
+            end
+        end
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- AUTO JJ
+--------------------------------------------------------------------------------
+
+local jjAtivo = false
+local jjInicio = 1
+local jjFinal = 150
+local jjDelay = 0.7
+local jjPular = true
+
+local function numeroParaExtenso(n)
+    local unidades = {"zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove"}
+    local especiais = {"dez", "onze", "doze", "treze", "quatorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove"}
+    local dezenas = {"", "", "vinte", "trinta", "quarenta", "cinquenta", "sessenta", "setenta", "oitenta", "noventa"}
+    local centenas = {"", "cento", "duzentos", "trezentos", "quatrocentos", "quinhentos", "seiscentos", "setecentos", "oitocentos", "novecentos"}
+
+    if n == 0 then return "zero" end
+    if n == 100 then return "cem" end
+    if n == 1000 then return "mil" end
+
+    local function converterAte999(num)
+        if num < 10 then return unidades[num + 1] end
+        if num < 20 then return especiais[num - 9] end
+        if num < 100 then
+            local d = math.floor(num / 10)
+            local u = num % 10
+            if u == 0 then return dezenas[d + 1] end
+            return dezenas[d + 1] .. " e " .. unidades[u + 1]
+        end
+        if num < 1000 then
+            local c = math.floor(num / 100)
+            local resto = num % 100
+            if resto == 0 then return centenas[c + 1] end
+            return centenas[c + 1] .. " e " .. converterAte999(resto)
+        end
+        return tostring(num)
+    end
+
+    if n < 1000 then return converterAte999(n) end
+    if n < 2000 then return "mil" .. (n % 1000 > 0 and (" e " .. converterAte999(n % 1000)) or "") end
+    local milhar = math.floor(n / 1000)
+    local resto = n % 1000
+    return converterAte999(milhar) .. " mil" .. (resto > 0 and (" e " .. converterAte999(resto)) or "")
+end
+
+local function executarJJ(numero)
+    local texto = numeroParaExtenso(numero)
+    pcall(function()
+        game:GetService("ReplicatedStorage"):WaitForChild("DefaultChatSystemChatEvents"):WaitForChild("SayMessageRequest"):FireServer(texto, "All")
+    end)
+
+    if jjPular then
+        local char = LocalPlayer.Character
+        if char then
+            local humanoid = char:FindFirstChildOfClass("Humanoid")
+            if humanoid then
+                humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
+        end
+    end
+end
+
+TabJJ:CreateInput({
+    Name = "JJ Inicial",
+    PlaceholderText = "Ex: 1",
+    RemoveTextOnFocusLost = false,
+    Callback = function(Text)
+        jjInicio = tonumber(Text) or 1
+    end,
+})
+
+TabJJ:CreateInput({
+    Name = "JJ Final",
+    PlaceholderText = "Ex: 150",
+    RemoveTextOnFocusLost = false,
+    Callback = function(Text)
+        jjFinal = tonumber(Text) or 150
+    end,
+})
+
+TabJJ:CreateDropdown({
+    Name = "Tempo entre JJ",
+    Options = {"0.5", "0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.2", "1.3", "1.4", "1.5"},
+    CurrentOption = {"0.7"},
+    Callback = function(Option)
+        jjDelay = tonumber(Option[1]) or 0.7
+    end,
+})
+
+TabJJ:CreateToggle({
+    Name = "Pular junto com o JJ",
+    CurrentValue = true,
+    Callback = function(Value)
+        jjPular = Value
+    end,
+})
+
+TabJJ:CreateButton({
+    Name = "▶️ Iniciar Auto JJ (Extenso)",
+    Callback = function()
+        if jjAtivo then return end
+        if jjInicio > jjFinal then return end
+
+        jjAtivo = true
+        task.spawn(function()
+            for i = jjInicio, jjFinal do
+                if not jjAtivo then break end
+                executarJJ(i)
+                task.wait(jjDelay)
+            end
+            jjAtivo = false
+        end)
+    end,
+})
+
+TabJJ:CreateButton({
+    Name = "⏹️ Parar Auto JJ",
+    Callback = function()
+        jjAtivo = false
+    end,
+})
+
+TabJJ:CreateSection("Script Original")
+
+TabJJ:CreateButton({
+    Name = "🚀 Carregar Auto JJ Original (Sem Key)",
+    Callback = function()
+        pcall(function()
+            loadstring(game:HttpGet("https://rawscripts.net/raw/Brazilian-Army-Auto-JJs-EB-do-Delta-sem-key-224236"))()
+        end)
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- TAF / INFORMAÇÕES DAS DIVISÕES
+--------------------------------------------------------------------------------
+
+TabTAF:CreateSection("CIE 🕵️‍♂️")
+
+TabTAF:CreateButton({ Name = "📋 CIE = Agente.", Callback = function() copiarTexto("CIE = Agente.") end })
+TabTAF:CreateButton({ Name = "📋 Criador: vicofjgfhf", Callback = function() copiarTexto("Criador: vicofjgfhf") end })
+TabTAF:CreateButton({ Name = "📋 Sub criador: RIP_dabfj8w", Callback = function() copiarTexto("Sub criador: RIP_dabfj8w") end })
+TabTAF:CreateButton({ Name = "📋 Comandante & Subcomandante", Callback = function() copiarTexto("Comandante: narutodwk\nSubcomandante: Drakeekk") end })
+TabTAF:CreateButton({ Name = "📋 Comandante: narutodwk", Callback = function() copiarTexto("Comandante: narutodwk") end })
+TabTAF:CreateButton({ Name = "📋 Subcomandante: Drakeekk", Callback = function() copiarTexto("Subcomandante: Drakeekk") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhores Agentes.", Callback = function() copiarTexto("Saudações, senhores Agentes.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhores Fantasmas.", Callback = function() copiarTexto("Saudações, senhores Fantasmas.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhor Agente.", Callback = function() copiarTexto("Saudações, senhor Agente.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhor Fantasma.", Callback = function() copiarTexto("Saudações, senhor Fantasma.") end })
+TabTAF:CreateButton({ Name = "📋 Inteligência para Vitória & Saber para Prever.", Callback = function() copiarTexto("Inteligência para Vitória & Saber para Prever.") end })
+TabTAF:CreateButton({ Name = "📋 Solicitação Formal CIE", Callback = function() copiarTexto("Apresento minha solicitação formal para ingressar no Centro de Inteligência do Exército (CIE). Demonstro grande interesse em fazer parte desta respeitável divisão.") end })
+
+TabTAF:CreateSection("REC MEC 🐎")
+
+TabTAF:CreateButton({ Name = "📋 REC MEC = Cavaleiros.", Callback = function() copiarTexto("REC MEC = Cavaleiros.") end })
+TabTAF:CreateButton({ Name = "📋 Criador: ladraodebrainrot_81", Callback = function() copiarTexto("Criador: ladraodebrainrot_81") end })
+TabTAF:CreateButton({ Name = "📋 Comandante & Subcomandante", Callback = function() copiarTexto("Comandante: terro_2433.\nSubcomandante: Contanum5bl") end })
+TabTAF:CreateButton({ Name = "📋 Comandante: terro_2433.", Callback = function() copiarTexto("Comandante: terro_2433.") end })
+TabTAF:CreateButton({ Name = "📋 Subcomandante: Contanum5bl", Callback = function() copiarTexto("Subcomandante: Contanum5bl") end })
+TabTAF:CreateButton({ Name = "📋 Haverá sempre uma Cavalaria!", Callback = function() copiarTexto("Haverá sempre uma Cavalaria!") end })
+TabTAF:CreateButton({ Name = "📋 Aço na mente, motor no peito e honra na missão!", Callback = function() copiarTexto("Aço na mente, motor no peito e honra na missão!") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhores Cavaleiros.", Callback = function() copiarTexto("Saudações, senhores Cavaleiros.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhor Cavaleiro.", Callback = function() copiarTexto("Saudações, senhor Cavaleiro.") end })
+TabTAF:CreateButton({ Name = "📋 Licença, senhores Cavaleiros.", Callback = function() copiarTexto("Licença, senhores Cavaleiros.") end })
+TabTAF:CreateButton({ Name = "📋 Licença, senhor Cavaleiro.", Callback = function() copiarTexto("Licença, senhor Cavaleiro.") end })
+TabTAF:CreateButton({ Name = "📋 Com licença, senhores Cavaleiros.", Callback = function() copiarTexto("Com licença, senhores Cavaleiros.") end })
+TabTAF:CreateButton({ Name = "📋 Com licença, senhor Cavaleiro.", Callback = function() copiarTexto("Com licença, senhor Cavaleiro.") end })
+TabTAF:CreateButton({ Name = "📋 ATENÇÃO TURNO, PREPARAR PARA MARCHAR!", Callback = function() copiarTexto("ATENÇÃO TURNO, PREPARAR PARA MARCHAR!") end })
+TabTAF:CreateButton({ Name = "📋 ATENÇÃO TURNO, MARCHEM!", Callback = function() copiarTexto("ATENÇÃO TURNO, MARCHEM!") end })
+TabTAF:CreateButton({ Name = "📋 ATENÇÃO PELOTÃO, PREPARAR PARA MARCHAR!", Callback = function() copiarTexto("ATENÇÃO PELOTÃO, PREPARAR PARA MARCHAR!") end })
+TabTAF:CreateButton({ Name = "📋 ATENÇÃO PELOTÃO, MARCHEM!", Callback = function() copiarTexto("ATENÇÃO PELOTÃO, MARCHEM!") end })
+
+TabTAF:CreateSection("CAAT 🌵")
+
+TabTAF:CreateButton({ Name = "📋 Comandante & Subcomandante", Callback = function() copiarTexto("Comandante: SuSujapa973.\nSubcomandante: PATODONOTE.") end })
+TabTAF:CreateButton({ Name = "📋 Comandante: SuSujapa973.", Callback = function() copiarTexto("Comandante: SuSujapa973.") end })
+TabTAF:CreateButton({ Name = "📋 Subcomandante: PATODONOTE.", Callback = function() copiarTexto("Subcomandante: PATODONOTE.") end })
+TabTAF:CreateButton({ Name = "📋 O pai cria, a mãe educa e a Caatinga elimina.", Callback = function() copiarTexto("O pai cria, a mãe educa e a Caatinga elimina.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhores guardiões de Caatinga.", Callback = function() copiarTexto("Saudações, senhores guardiões de Caatinga.") end })
+
+TabTAF:CreateSection("CYBER 🖥️")
+
+TabTAF:CreateButton({ Name = "📋 Criador: wAnTee16j5156.", Callback = function() copiarTexto("Criador: wAnTee16j5156.") end })
+TabTAF:CreateButton({ Name = "📋 Dono: NOEL_RK18.", Callback = function() copiarTexto("Dono: NOEL_RK18.") end })
+TabTAF:CreateButton({ Name = "📋 Comandante & Subcomandante", Callback = function() copiarTexto("Comandante: TenenteCanx.\nSubcomandante: highhandry98") end })
+TabTAF:CreateButton({ Name = "📋 Comandante: TenenteCanx.", Callback = function() copiarTexto("Comandante: TenenteCanx.") end })
+TabTAF:CreateButton({ Name = "📋 Subcomandante: highhandry98", Callback = function() copiarTexto("Subcomandante: highhandry98") end })
+TabTAF:CreateButton({ Name = "📋 Segurança no ciberespaço, soberania para a Nação.", Callback = function() copiarTexto("Segurança no ciberespaço, soberania para a Nação.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhores Analistas.", Callback = function() copiarTexto("Saudações, senhores Analistas.") end })
+TabTAF:CreateButton({ Name = "📋 JURO GUARDAR SIGILO SOBRE TUDO QUE VER E OUVIR NO COMDCIBER!", Callback = function() copiarTexto("JURO GUARDAR SIGILO SOBRE TUDO QUE VER E OUVIR NO COMDCIBER!") end })
+
+TabTAF:CreateSection("BAC ☠️")
+
+TabTAF:CreateButton({ Name = "📋 Dono: MateusHgz", Callback = function() copiarTexto("Dono: MateusHgz") end })
+TabTAF:CreateButton({ Name = "📋 Comandante & Subcomandante", Callback = function() copiarTexto("Comandante: SasukeePro202.\nSubcomandante: DanielSxS2.") end })
+TabTAF:CreateButton({ Name = "📋 Comandante: SasukeePro202.", Callback = function() copiarTexto("Comandante: SasukeePro202.") end })
+TabTAF:CreateButton({ Name = "📋 Subcomandante: DanielSxS2.", Callback = function() copiarTexto("Subcomandante: DanielSxS2.") end })
+TabTAF:CreateButton({ Name = "📋 O máximo de confusão, morte e destruição na retaguarda do inimigo.", Callback = function() copiarTexto("O máximo de confusão, morte e destruição na retaguarda do inimigo.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhor Comando.", Callback = function() copiarTexto("Saudações, senhor Comando.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhores Comandos.", Callback = function() copiarTexto("Saudações, senhores Comandos.") end })
+
+TabTAF:CreateSection("BPE 👮‍♂️")
+
+TabTAF:CreateButton({ Name = "📋 BPE: Policial", Callback = function() copiarTexto("BPE: Policial") end })
+TabTAF:CreateButton({ Name = "📋 Comandante & Subcomandante", Callback = function() copiarTexto("Comandante: zCostasz.\nSubcomandante: Matheuslindo587.") end })
+TabTAF:CreateButton({ Name = "📋 Comandante: zCostasz.", Callback = function() copiarTexto("Comandante: zCostasz.") end })
+TabTAF:CreateButton({ Name = "📋 Subcomandante: Matheuslindo587.", Callback = function() copiarTexto("Subcomandante: Matheuslindo587.") end })
+TabTAF:CreateButton({ Name = "📋 Orientar o Responsável, Corrigir o Irresponsável, Prender o Incorrigível.", Callback = function() copiarTexto("Orientar o Responsável, Corrigir o Irresponsável, Prender o Incorrigível.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhores Policiais.", Callback = function() copiarTexto("Saudações, senhores Policiais.") end })
+TabTAF:CreateButton({ Name = "📋 Saudações, senhor Policial.", Callback = function() copiarTexto("Saudações, senhor Policial.") end })
+
+TabTAF:CreateSection("BFE 🔪")
+
+TabTAF:CreateButton({ Name = "📋 BFE = Fantasma.", Callback = function() copiarTexto("BFE = Fantasma.") end })
+TabTAF:CreateButton({ Name = "📋 Criador: MaxTheJp1. Criado: 1983.", Callback = function() copiarTexto("Criador: MaxTheJp1. Criado: 1983.") end })
+TabTAF:CreateButton({ Name = "📋 Comandante & Subcomandante", Callback = function() copiarTexto("Comandante: NATANHMELLO4.\nSubcomandante: RenanFoxiy.") end })
+TabTAF:CreateButton({ Name = "📋 Comandante: NATANHMELLO4.", Callback = function() copiarTexto("Comandante: NATANHMELLO4.") end })
+TabTAF:CreateButton({ Name = "📋 Subcomandante: RenanFoxiy.", Callback = function() copiarTexto("Subcomandante: RenanFoxiy.") end })
+TabTAF:CreateButton({ Name = "📋 Qualquer missão, em qualquer lugar, a qualquer hora, de qualquer maneira.", Callback = function() copiarTexto("Qualquer missão, em qualquer lugar, a qualquer hora, de qualquer maneira.") end })
+TabTAF:CreateButton({ Name = "📋 Escudo BFE (Descrição)", Callback = function() copiarTexto("O escudo do BFE possui fundo preto com bordas amarelas. No centro há um paraquedas branco junto de uma faca vermelha, simbolizando operações especiais e combate.") end })
+TabTAF:CreateButton({ Name = "📋 Com licença, senhor Agente.", Callback = function() copiarTexto("Com licença, senhor Agente.") end })
+TabTAF:CreateButton({ Name = "📋 Com licença, senhor Fantasma.", Callback = function() copiarTexto("Com licença, senhor Fantasma.") end })
+
+--------------------------------------------------------------------------------
+-- TREINAMENTOS MANUAIS — GRADUADOS E PRAÇAS
+--------------------------------------------------------------------------------
+
+local function criarBotaoCopiar(secao, nome, texto)
+    secao:CreateButton({
+        Name = "📋 " .. nome,
+        Callback = function()
+            copiarTexto(texto)
+        end,
+    })
+end
+
+--------------------------------------------------------------------------------
+-- GRADUADOS
+--------------------------------------------------------------------------------
+
+TabTreinamento:CreateSection("🎓 GRADUADOS")
+
+criarBotaoCopiar(TabTreinamento, "Reprovação — arma/violão",
+    ';h "Quem pegar a arma, atirar ou pegar o violão estará reprovado."')
+
+criarBotaoCopiar(TabTreinamento, "Organizem essa fila!",
+    ";h Organizem essa fila!")
+
+criarBotaoCopiar(TabTreinamento, "Tempo para organizar a fila",
+    ";h Vou dar um tempo para vocês organizarem essa fila.")
+
+criarBotaoCopiar(TabTreinamento, "Countdown 200",
+    ";countdown 200")
+
+criarBotaoCopiar(TabTreinamento, "Continência + Bandeira + STS",
+    ';h "Ao abrir o portão, prestem continência a mim e ao meu auxiliar. Em seguida, à Bandeira e STS à direita."')
+
+criarBotaoCopiar(TabTreinamento, "Apresentação do auxiliar",
+    ';h "Olá! Chamo-me Jehfbejdbf e serei o auxiliar de vocês neste treinamento. Boa sorte a todos!"')
+
+criarBotaoCopiar(TabTreinamento, "Polichinelos — Graduados",
+    ';h "Iniciaremos com 150 polichinelos para computador, e 170 para mobile e console."')
+
+criarBotaoCopiar(TabTreinamento, "Ir para o clone",
+    ';h "Quem terminar os polichinelos vá para o clone na linha vermelha."')
+
+criarBotaoCopiar(TabTreinamento, "PREPARAR PARA MARCHAR!",
+    ";h PREPARAR PARA MARCHAR!")
+
+criarBotaoCopiar(TabTreinamento, "MARCHEM!!!",
+    ";h MARCHEM!!!")
+
+criarBotaoCopiar(TabTreinamento, "MARCHEM DIVAS!!!",
+    ";hpk MARCHEM DIVAS!!!")
+
+criarBotaoCopiar(TabTreinamento, "Lixo — perder 1 ponto",
+    ';h "Quem tocar no lixo será punido e perderá 1 ponto."')
+
+criarBotaoCopiar(TabTreinamento, "STS normal",
+    ';h "A quem eu tocar, faça STS normal."')
+
+criarBotaoCopiar(TabTreinamento, "Linha verde",
+    ';h "A quem eu tocar, linha verde".')
+
+criarBotaoCopiar(TabTreinamento, "AO TIMER!",
+    ";h AO TIMER!")
+
+--------------------------------------------------------------------------------
+-- COUNTDOWN GRADUADOS
+--------------------------------------------------------------------------------
+
+TabTreinamento:CreateSection("⏱️ COUNTDOWN — GRADUADOS")
+
+local countdownGraduados = "30"
+
+TabTreinamento:CreateDropdown({
+    Name = "Escolher Countdown",
+    Options = {"200", "30", "35", "27", "29", "15"},
+    CurrentOption = {"30"},
+    Callback = function(Option)
+        countdownGraduados = Option[1]
+    end,
+})
+
+TabTreinamento:CreateButton({
+    Name = "📋 Copiar Countdown Escolhido",
+    Callback = function()
+        copiarTexto(";countdown " .. countdownGraduados)
+    end,
+})
+
+TabTreinamento:CreateSection("🏃 PARKOUR — GRADUADOS")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 1 — 30 segundos",
+    ";countdown 30")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 2 — 35 segundos",
+    ";countdown 35")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 3 — 27 segundos",
+    ";countdown 27")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 4 — 29 segundos",
+    ";countdown 29")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 5 — 15 segundos",
+    ";countdown 15")
+
+--------------------------------------------------------------------------------
+-- FINALIZAÇÃO GRADUADOS
+--------------------------------------------------------------------------------
+
+TabTreinamento:CreateSection("🏁 FINALIZAÇÃO — GRADUADOS")
+
+criarBotaoCopiar(TabTreinamento, "Peguem a placa!",
+    ";h Peguem a placa!")
+
+criarBotaoCopiar(TabTreinamento, "Duas perguntas",
+    ';h "Farei duas perguntas valendo um ponto."')
+
+criarBotaoCopiar(TabTreinamento, "Quem responder abaixa a placa",
+    ";h Quem responder abaixa a placa.")
+
+criarBotaoCopiar(TabTreinamento, "Se errar não ganha ponto",
+    ";h Se errar uma pergunta não ganha ponto.")
+
+criarBotaoCopiar(TabTreinamento, "Se errar não ganhará o ponto",
+    ';h "Se errar uma pergunta, não ganhará o ponto."')
+
+criarBotaoCopiar(TabTreinamento, "Texto gramatical",
+    ';h "Agora vocês irão fazer um texto gramatical."')
+
+criarBotaoCopiar(TabTreinamento, "Tema do texto",
+    ';h "O tema é: por que vocês querem subir de patente?"')
+
+criarBotaoCopiar(TabTreinamento, "Parabéns aos aprovados",
+    ';hg "Parabéns a todos vocês, aprovados!"')
+
+criarBotaoCopiar(TabTreinamento, "Patentes em 10 minutos",
+    ';h "Suas patentes serão entregues em 10 minutos."')
+
+--------------------------------------------------------------------------------
+-- TÍTULOS GRADUADOS
+--------------------------------------------------------------------------------
+
+TabTreinamento:CreateSection("🏆 TÍTULOS — GRADUADOS")
+
+criarBotaoCopiar(TabTreinamento, "Título 1",
+    ";titler 1")
+
+criarBotaoCopiar(TabTreinamento, "Título 2",
+    ";titleo 2")
+
+criarBotaoCopiar(TabTreinamento, "Título 3",
+    ";titley 3")
+
+criarBotaoCopiar(TabTreinamento, "APROVADO!",
+    ";titleg APROVADO!")
+
+--------------------------------------------------------------------------------
+-- PRAÇAS
+--------------------------------------------------------------------------------
+
+TabTreinamento:CreateSection("🎖️ PRAÇAS")
+
+criarBotaoCopiar(TabTreinamento, "Reprovação — arma/violão",
+    ';h "Quem pegar a arma, atirar ou pegar o violão estará reprovado."')
+
+criarBotaoCopiar(TabTreinamento, "Organizem essa fila!",
+    ";h Organizem essa fila!")
+
+criarBotaoCopiar(TabTreinamento, "Tempo para organizar a fila",
+    ";h Vou dar um tempo para vocês organizarem essa fila.")
+
+criarBotaoCopiar(TabTreinamento, "Countdown 200",
+    ";countdown 200")
+
+criarBotaoCopiar(TabTreinamento, "Continência + Bandeira + STS",
+    ';h "Ao abrir o portão, prestem continência a mim e ao meu auxiliar. Em seguida, à Bandeira e STS à direita."')
+
+criarBotaoCopiar(TabTreinamento, "Apresentação do auxiliar",
+    ';h "Olá! Chamo-me Jehfbejdbf e serei o auxiliar de vocês neste treinamento. Boa sorte a todos!"')
+
+criarBotaoCopiar(TabTreinamento, "150 polichinelos — Praças",
+    ';h "Iniciaremos com 150 polichinelos para todos')
+
+criarBotaoCopiar(TabTreinamento, "Ir para o clone",
+    ';h "Quem terminar os polichinelos vá para o clone na linha vermelha."')
+
+criarBotaoCopiar(TabTreinamento, "PREPARAR PARA MARCHAR!",
+    ";h PREPARAR PARA MARCHAR!")
+
+criarBotaoCopiar(TabTreinamento, "MARCHEM!!!",
+    ";h MARCHEM!!!")
+
+criarBotaoCopiar(TabTreinamento, "MARCHEM DIVAS!!!",
+    ";hpk MARCHEM DIVAS!!!")
+
+criarBotaoCopiar(TabTreinamento, "Lixo — perder 1 ponto",
+    ';h "Quem tocar no lixo será punido e perderá 1 ponto."')
+
+criarBotaoCopiar(TabTreinamento, "STS normal",
+    ';h "A quem eu tocar, faça STS normal."')
+
+criarBotaoCopiar(TabTreinamento, "Linha verde",
+    ';h "A quem eu tocar, linha verde".')
+
+criarBotaoCopiar(TabTreinamento, "AO TIMER!",
+    ";h AO TIMER!")
+
+--------------------------------------------------------------------------------
+-- COUNTDOWN PRAÇAS
+--------------------------------------------------------------------------------
+
+TabTreinamento:CreateSection("⏱️ COUNTDOWN — PRAÇAS")
+
+local countdownPracas = "35"
+
+TabTreinamento:CreateDropdown({
+    Name = "Escolher Countdown — Praças",
+    Options = {"200", "35", "40", "30", "32", "20"},
+    CurrentOption = {"35"},
+    Callback = function(Option)
+        countdownPracas = Option[1]
+    end,
+})
+
+TabTreinamento:CreateButton({
+    Name = "📋 Copiar Countdown Escolhido",
+    Callback = function()
+        copiarTexto(";countdown " .. countdownPracas)
+    end,
+})
+
+TabTreinamento:CreateSection("🏃 PARKOUR — PRAÇAS")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 1 — 35 segundos",
+    ";countdown 35")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 2 — 40 segundos",
+    ";countdown 40")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 3 — 30 segundos",
+    ";countdown 30")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 4 — 32 segundos",
+    ";countdown 32")
+
+criarBotaoCopiar(TabTreinamento, "Parkour 5 — 20 segundos",
+    ";countdown 20")
+
+--------------------------------------------------------------------------------
+-- FINALIZAÇÃO PRAÇAS
+--------------------------------------------------------------------------------
+
+TabTreinamento:CreateSection("🏁 FINALIZAÇÃO — PRAÇAS")
+
+criarBotaoCopiar(TabTreinamento, "Peguem a placa!",
+    ";h Peguem a placa!")
+
+criarBotaoCopiar(TabTreinamento, "Duas perguntas",
+    ';h "Farei duas perguntas valendo um ponto."')
+
+criarBotaoCopiar(TabTreinamento, "Quem responder abaixa a placa",
+    ";h Quem responder abaixa a placa.")
+
+criarBotaoCopiar(TabTreinamento, "Se errar não ganha ponto",
+    ";h Se errar uma pergunta não ganha ponto.")
+
+criarBotaoCopiar(TabTreinamento, "Se errar não ganhará o ponto",
+    ';h "Se errar uma pergunta, não ganhará o ponto."')
+
+criarBotaoCopiar(TabTreinamento, "Texto gramatical",
+    ';h "Agora vocês irão fazer um texto gramatical."')
+
+criarBotaoCopiar(TabTreinamento, "Tema do texto",
+    ';h "O tema é: por que vocês querem subir de patente?"')
+
+criarBotaoCopiar(TabTreinamento, "Parabéns aos aprovados",
+    ';hg "Parabéns a todos vocês, aprovados!"')
+
+criarBotaoCopiar(TabTreinamento, "Patentes em 10 minutos",
+    ';h "Suas patentes serão entregues em 10 minutos."')
+
+--------------------------------------------------------------------------------
+-- COPIAR NOME DOS JOGADORES E APLICAR TÍTULOS
+--------------------------------------------------------------------------------
+
+TabTreinamento:CreateSection("👤 COPIAR NOME DOS JOGADORES")
+
+local jogadorSelecionado = nil
+local dropdownJogadores = nil
+
+local function obterNomesJogadores()
+    local nomes = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            table.insert(nomes, player.Name)
+        end
+    end
+
+    table.sort(nomes)
+
+    if #nomes == 0 then
+        nomes = {"Nenhum jogador encontrado"}
+    end
+
+    return nomes
+end
+
+local function acaoNoJogador(prefixoComando, sufixoComando)
+    if jogadorSelecionado and jogadorSelecionado ~= "Nenhum jogador encontrado" then
+        sufixoComando = sufixoComando and (" " .. sufixoComando) or ""
+        copiarTexto(prefixoComando .. " " .. jogadorSelecionado .. sufixoComando)
+    else
+        Rayfield:Notify({
+            Title = "Jogador",
+            Content = "Selecione um jogador primeiro.",
+            Duration = 2
+        })
+    end
+end
+
+local nomesIniciais = obterNomesJogadores()
+jogadorSelecionado = nomesIniciais[1]
+
+dropdownJogadores = TabTreinamento:CreateDropdown({
+    Name = "Selecionar jogador",
+    Options = nomesIniciais,
+    CurrentOption = {nomesIniciais[1]},
+    Callback = function(Option)
+        if Option and Option[1] then
+            jogadorSelecionado = Option[1]
+        end
+    end,
+})
+
+TabTreinamento:CreateButton({
+    Name = "📋 Copiar nome selecionado",
+    Callback = function()
+        if jogadorSelecionado and jogadorSelecionado ~= "Nenhum jogador encontrado" then
+            copiarTexto(jogadorSelecionado)
+        else
+            Rayfield:Notify({
+                Title = "Jogador",
+                Content = "Selecione um jogador primeiro.",
+                Duration = 2
+            })
+        end
+    end,
+})
+
+TabTreinamento:CreateSection("🏷️ APLICAR TÍTULO NO JOGADOR")
+
+TabTreinamento:CreateButton({ Name = "🎯 Titler 1", Callback = function() acaoNoJogador(";titler", "1") end })
+TabTreinamento:CreateButton({ Name = "🎯 Titler 2", Callback = function() acaoNoJogador(";titleo", "2") end })
+TabTreinamento:CreateButton({ Name = "🎯 Titler 3", Callback = function() acaoNoJogador(";titley", "3") end })
+TabTreinamento:CreateButton({ Name = "🎯 Titler 4", Callback = function() acaoNoJogador(";titley", "4") end })
+TabTreinamento:CreateButton({ Name = "🎯 Titler 5", Callback = function() acaoNoJogador(";titley", "5") end })
+TabTreinamento:CreateButton({ Name = "🎯 Titler 6", Callback = function() acaoNoJogador(";titley", "6") end })
+TabTreinamento:CreateButton({ Name = "🎯 Titler Aprovado", Callback = function() acaoNoJogador(";titleg", "APROVADO!") end })
+TabTreinamento:CreateButton({ Name = "🎯 Titler Diva", Callback = function() acaoNoJogador(";titlep", "Diva") end })
+TabTreinamento:CreateButton({ Name = "🎯 Titler Lixeiro", Callback = function() acaoNoJogador(";titleg", "Lixeiro") end })
+
+TabTreinamento:CreateButton({
+    Name = "🔄 Atualizar lista de jogadores",
+    Callback = function()
+        local nomes = obterNomesJogadores()
+
+        if dropdownJogadores then
+            dropdownJogadores:Refresh(nomes)
+        end
+
+        jogadorSelecionado = nomes[1]
+
+        Rayfield:Notify({
+            Title = "Jogadores",
+            Content = "Lista atualizada.",
+            Duration = 1.5
+        })
+    end,
+})
+
+Players.PlayerAdded:Connect(function()
+    task.wait(0.5)
+    if dropdownJogadores then
+        dropdownJogadores:Refresh(obterNomesJogadores())
+    end
+end)
+
+Players.PlayerRemoving:Connect(function()
+    task.wait(0.5)
+    if dropdownJogadores then
+        dropdownJogadores:Refresh(obterNomesJogadores())
+    end
+end)
+
+task.defer(function()
+    refreshRoutesList()
+end)
